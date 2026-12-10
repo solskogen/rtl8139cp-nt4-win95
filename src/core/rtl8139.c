@@ -304,19 +304,16 @@ enum rtl_result rtl_set_filter(struct rtl_device *d, uint32_t flags,
     return RTL_OK;
 }
 
-enum rtl_result rtl_send(struct rtl_device *d, const uint8_t *frame, unsigned size)
+enum rtl_result rtl_send_gather(struct rtl_device *d, rtl_gather_fn gather,
+                                void *context)
 {
-    unsigned length, i, index;
+    unsigned length, size, i, index, offset;
     uint8_t *out;
     struct rtl_descriptor *desc;
-    if (size < 14 || size > RTL_MAX_FRAME)
-        return RTL_INVALID;
     if (!d->running)
         return RTL_STOPPED;
     if (d->faulted)
         return RTL_IO_ERROR;
-    if (d->config.vlan_id && vlan_type(frame + 12))
-        return RTL_INVALID;
     if (d->tx_count == RTL_RING_COUNT)
         return RTL_FULL;
     index = d->tx_head;
@@ -327,16 +324,22 @@ enum rtl_result rtl_send(struct rtl_device *d, const uint8_t *frame, unsigned si
     }
     d->bus.barrier(d->bus.context);
     out = d->dma.tx_buffer[index];
+    offset = d->config.vlan_id ? 4u : 0u;
+    size = 0;
+    if (!gather(context, out + offset, RTL_MAX_FRAME, &size) || size < 14 ||
+        size > RTL_MAX_FRAME)
+        return RTL_INVALID;
     if (d->config.vlan_id) {
-        copy_bytes(out, frame, 12);
+        if (vlan_type(out + 16))
+            return RTL_INVALID;
+        for (i = 0; i < 12; ++i)
+            out[i] = out[i + 4];
         out[12] = 0x81;
         out[13] = 0;
         out[14] = (uint8_t)(d->config.vlan_id >> 8);
         out[15] = (uint8_t)d->config.vlan_id;
-        copy_bytes(out + 16, frame + 12, size - 12);
         length = size + 4;
     } else {
-        copy_bytes(out, frame, size);
         length = size;
     }
     for (i = length; i < RTL_MIN_FRAME; ++i)
@@ -352,6 +355,36 @@ enum rtl_result rtl_send(struct rtl_device *d, const uint8_t *frame, unsigned si
     d->bus.barrier(d->bus.context);
     d->bus.write8(d->bus.context, RTL_TX_POLL, 0x40);
     return RTL_OK;
+}
+
+struct flat_frame {
+    const uint8_t *frame;
+    unsigned size;
+};
+
+static int gather_flat(void *context, uint8_t *dst, unsigned max_size,
+                       unsigned *out_size)
+{
+    const struct flat_frame *f = context;
+    if (f->size > max_size)
+        return 0;
+    copy_bytes(dst, f->frame, f->size);
+    *out_size = f->size;
+    return 1;
+}
+
+enum rtl_result rtl_send(struct rtl_device *d, const uint8_t *frame, unsigned size)
+{
+    struct flat_frame f = {frame, size};
+    if (size < 14 || size > RTL_MAX_FRAME)
+        return RTL_INVALID;
+    if (!d->running)
+        return RTL_STOPPED;
+    if (d->faulted)
+        return RTL_IO_ERROR;
+    if (d->config.vlan_id && vlan_type(frame + 12))
+        return RTL_INVALID;
+    return rtl_send_gather(d, gather_flat, &f);
 }
 
 unsigned rtl_reap_tx(struct rtl_device *d)

@@ -27,8 +27,10 @@ struct frame {
 static struct {
     uint8_t regs[256];
     uint32_t tctr;
+    unsigned tctr_reads, reset_polls;
     unsigned tx_index, rx_index;
     int gone, tx_stuck, reset_stuck, cplus;
+    int tctr_free_running, tctr_stuck;
     int tally_survives_reset; /* reset leaves the tally counters intact */
     unsigned reset_stuck_after; /* resets that complete before it sticks */
     int bus_master_at_autoload;
@@ -146,7 +148,12 @@ static unsigned offset(uint32_t port, unsigned width)
 uint8_t port_in8(uint32_t port)
 {
     unsigned r = offset(port, 1);
-    return chip.gone ? 0xff : chip.regs[r];
+    if (chip.gone)
+        return 0xff;
+    if (r == RTL_COMMAND && (chip.regs[r] & 0x10) && !chip.reset_stuck &&
+        chip.reset_polls && --chip.reset_polls == 0)
+        chip.regs[r] = 0;
+    return chip.regs[r];
 }
 
 uint16_t port_in16(uint32_t port)
@@ -160,8 +167,12 @@ uint32_t port_in32(uint32_t port)
     unsigned r = offset(port, 4);
     if (chip.gone)
         return UINT32_MAX;
-    if (r == RTL_TIMER)
+    if (r == RTL_TIMER) {
+        ++chip.tctr_reads;
+        if (chip.tctr_stuck)
+            return 0;
         return chip.tctr += 50;
+    }
     return reg32(r);
 }
 
@@ -180,7 +191,7 @@ void port_out8(uint32_t port, uint8_t v)
         set16(RTL_INTERRUPT_MASK, 0);
         set16(RTL_INTERRUPT_STATUS, 0);
         set16(RTL_CPLUS_COMMAND, 0);
-        chip.regs[r] = 0;
+        chip.regs[r] = chip.reset_polls ? 0x10 : 0;
         chip.tx_index = chip.rx_index = 0;
         if (!chip.tally_survives_reset)
             memset(&chip.tally, 0, sizeof(chip.tally));
@@ -214,7 +225,8 @@ void port_out32(uint32_t port, uint32_t v)
     if (chip.gone)
         return;
     if (r == RTL_TIMER) {
-        chip.tctr = 0;
+        if (!chip.tctr_free_running)
+            chip.tctr = 0;
     } else if (r == RTL_TALLY_COMMAND && (v & 8)) {
         assert(reg32(RTL_TALLY_COMMAND + 4) == 0);
         memcpy(translate(v & ~UINT32_C(0x3f), 64), &chip.tally, 64);
@@ -273,7 +285,7 @@ static unsigned config_fail, assign_fail, assign_null, map_fail;
 static uint32_t interrupt_vector, interrupt_level;
 static void (NDIS_CALL *shutdown_fn)(void *);
 static void *shutdown_context;
-static unsigned resources_available, indications, indication_completes;
+static unsigned resources_available, indications, indication_completes, rx_refill;
 static struct frame indicated[64];
 static uint32_t last_error[8];
 static unsigned errors;
@@ -631,6 +643,10 @@ void EthFilterDprIndicateReceive(void *filter, ndis_handle context,
     memcpy(f->data, header, 14 + packet_size);
     f->size = 14 + packet_size;
     last_receive = context;
+    if (rx_refill) {
+        --rx_refill;
+        assert(inject_rx(f->data, f->size));
+    }
     if (transfer_offset >= 0) {
         struct test_buffer b2 = {{0}, transfer_data + 5, sizeof(transfer_data) - 5};
         struct test_buffer b1 = {{&b2.link}, transfer_null_va ? 0 : transfer_data, 5};
@@ -667,7 +683,7 @@ static void reset_world(void)
     transfer_null_va = 0;
     pci_write_ignored = pci_bus_master_ignored = 0;
     address_length = 0;
-    indications = indication_completes = resources_available = 0;
+    indications = indication_completes = resources_available = rx_refill = 0;
     transfer_offset = -1;
     for (i = 0; i < sizeof(settings) / sizeof(settings[0]); ++i)
         settings[i].present = 0;
@@ -896,6 +912,19 @@ static void test_queries(void)
     }
     chip.tally.rx_missed = 3;
     assert(query32(OID_GEN_RCV_NO_BUFFER) == 0xfffe + 5);
+    /* Multiple 16-bit counter wraps between queries without a chip reset. */
+    {
+        uint32_t missed_base = query32(OID_GEN_RCV_NO_BUFFER);
+        uint32_t align_base = query32(OID_802_3_RCV_ERROR_ALIGNMENT);
+        unsigned step;
+        for (step = 1; step <= 4; ++step) {
+            chip.tally.rx_missed = (uint16_t)(chip.tally.rx_missed + 0x9000u);
+            chip.tally.rx_alignment = (uint16_t)(chip.tally.rx_alignment + 0x9000u);
+            assert(query32(OID_GEN_RCV_NO_BUFFER) == missed_base + step * 0x9000u);
+            assert(query32(OID_802_3_RCV_ERROR_ALIGNMENT) ==
+                   align_base + step * 0x9000u);
+        }
+    }
     halt();
 }
 
@@ -1116,6 +1145,24 @@ static void test_receive(void)
         assert(service_interrupt());
         assert(indications == before && query32(OID_GEN_RCV_ERROR) == 1);
     }
+    /* Sustained burst exceeding DPC_ROUNDS * RX_BUDGET leaves IRQ pending
+     * and delivers the rest on the following DPC with zero dropped frames. */
+    {
+        uint32_t ok_before = query32(OID_GEN_RCV_OK);
+        unsigned total_before = indications;
+        for (i = 0; i < RTL_RING_COUNT - 1; ++i) {
+            make_frame(f, 64, (uint8_t)i);
+            assert(inject_rx(f, 64));
+        }
+        rx_refill = 550;
+        assert(service_interrupt());
+        assert(indications - total_before == 8u * 64u);
+        assert(interrupt_line());
+        assert(service_interrupt());
+        assert(!interrupt_line());
+        assert(indications - total_before == (RTL_RING_COUNT - 1u) + 550u);
+        assert(query32(OID_GEN_RCV_OK) == ok_before + (RTL_RING_COUNT - 1u) + 550u);
+    }
     halt();
 }
 
@@ -1199,6 +1246,21 @@ static void test_link_and_errors(void)
     assert((pci_command_value() & 5) == 5);
     assert(send_frame(f, 60) == NDIS_STATUS_SUCCESS);
 
+    /* TCTR free-running across 32-bit wrap and stuck TCTR cap behavior. */
+    chip.tctr_free_running = 1;
+    chip.tctr = 0xffffffa0u;
+    chip.tctr_reads = 0;
+    chip.reset_polls = 2;
+    assert(chars.reset(&addressing, adapter) == NDIS_STATUS_SUCCESS);
+    assert(chip.tctr_reads == 8);
+    chip.tctr_free_running = 0;
+    chip.tctr_stuck = 1;
+    chip.tctr_reads = 0;
+    chip.reset_polls = 2;
+    assert(chars.reset(&addressing, adapter) == NDIS_STATUS_SUCCESS);
+    assert(chip.tctr_reads == 705);
+    chip.tctr_stuck = 0;
+
     /* A reset that cannot restore bus mastering is not a recovery. */
     {
         uint8_t command[2] = {pci_space[4], pci_space[5]};
@@ -1216,7 +1278,7 @@ static void test_link_and_errors(void)
 
 static void test_configuration(void)
 {
-    uint8_t f[64], mac[6];
+    uint8_t f[RTL_MAX_FRAME], mac[6];
     uint32_t written, needed;
     reset_world();
     set_config("ConnectionType", 1, 4);
@@ -1234,6 +1296,17 @@ static void test_configuration(void)
     assert(send_frame(f, 60) == NDIS_STATUS_SUCCESS);
     assert(chip.sent[0].size == 64 && chip.sent[0].data[12] == 0x81 &&
            chip.sent[0].data[14] == 0x01 && chip.sent[0].data[15] == 0x23);
+    make_frame(f, RTL_MAX_FRAME, 7);
+    assert(send_frame(f, RTL_MAX_FRAME) == NDIS_STATUS_SUCCESS);
+    assert(chip.sent[1].size == RTL_MAX_TAGGED_FRAME);
+    assert(!memcmp(chip.sent[1].data, f, 12));
+    assert(chip.sent[1].data[12] == 0x81 && chip.sent[1].data[13] == 0x00 &&
+           chip.sent[1].data[14] == 0x01 && chip.sent[1].data[15] == 0x23);
+    assert(!memcmp(chip.sent[1].data + 16, f + 12, RTL_MAX_FRAME - 12));
+    f[12] = 0x81;
+    f[13] = 0x00;
+    assert(send_frame(f, 60) == NDIS_STATUS_FAILURE);
+    assert(query32(OID_GEN_XMIT_ERROR) == 1);
     halt();
 }
 

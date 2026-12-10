@@ -175,6 +175,10 @@ struct rtl_device {
 /* Buffer is borrowed only for the duration of this synchronous callback.
  * Reentry into the device, and retaining this pointer, are not permitted. */
 typedef void (*rtl_receive_fn)(void *, const uint8_t *, unsigned);
+/* Copies up to max_size bytes of an outbound frame directly into dst and
+ * writes the byte count to *out_size. Returns nonzero on success, or zero
+ * if the frame cannot be gathered (the descriptor is not submitted). */
+typedef int (*rtl_gather_fn)(void *, uint8_t *, unsigned, unsigned *);
 
 int rtl_valid_mac(const uint8_t mac[6]);
 /* Before rtl_init only: verifies the C+ engine, resets it (stopping any DMA
@@ -195,6 +199,7 @@ enum rtl_result rtl_ack_interrupts(struct rtl_device *, uint16_t);
 enum rtl_result rtl_set_filter(struct rtl_device *, uint32_t,
                                const uint8_t *, unsigned);
 enum rtl_result rtl_send(struct rtl_device *, const uint8_t *, unsigned);
+enum rtl_result rtl_send_gather(struct rtl_device *, rtl_gather_fn, void *);
 unsigned rtl_reap_tx(struct rtl_device *);
 unsigned rtl_poll_rx(struct rtl_device *, unsigned, rtl_receive_fn, void *);
 /* Bounded (about 10 ms) busy wait. Whether a chip reset clears the counters

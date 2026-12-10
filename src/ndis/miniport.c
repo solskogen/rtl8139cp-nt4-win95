@@ -18,6 +18,11 @@
 #define HEADER_SIZE 14u
 #define DPC_ROUNDS 8u
 #define RX_BUDGET 64u
+/* rtl_ack_interrupts precedes rtl_poll_rx; draining up to a full ring each
+ * round ensures any frame arriving afterwards re-asserts ISR before
+ * update_mask re-enables interrupts, even when DPC_ROUNDS is reached. */
+_Static_assert(RX_BUDGET >= RTL_RING_COUNT,
+               "each DPC round must drain a full RX ring");
 #define VENDOR_DRIVER_VERSION 0x00010000u
 #define PACKET_FILTERS (NDIS_PACKET_TYPE_DIRECTED | NDIS_PACKET_TYPE_MULTICAST | \
                         NDIS_PACKET_TYPE_ALL_MULTICAST |                       \
@@ -102,7 +107,6 @@ struct adapter {
     unsigned multicast_count;
     uint8_t multicast[MAX_MULTICAST * 6];
     uint8_t permanent[6];
-    uint8_t scratch[RTL_BUFFER_SIZE];
 };
 
 static void copy(void *dst, const void *src, unsigned count)
@@ -166,16 +170,24 @@ static void bus_write32(void *c, unsigned r, uint32_t v)
     port_out32(((struct adapter *)c)->io + r, v);
 }
 
-/* TCTR counts PCI clocks (33 MHz). The read cap bounds the wait even if the
- * counter does not advance or the bus clock is slower. */
+/* TCTR counts PCI clocks (33.33 MHz; 34 ticks/us rounds up). Reading back
+ * after zeroing flushes the posted write and handles free-running emulators
+ * via modular elapsed ticks; the read cap bounds the wait if TCTR stalls. */
 static void bus_stall(void *c, unsigned us)
 {
     struct adapter *a = c;
-    uint32_t target = us * 33u;
+    uint32_t target = us * 34u;
     uint32_t cap = us * 64u + 64u;
+    uint32_t start, now;
     port_out32(a->io + RTL_TIMER, 0);
-    while (cap-- && port_in32(a->io + RTL_TIMER) < target)
-        ;
+    start = port_in32(a->io + RTL_TIMER);
+    if (start == UINT32_MAX)
+        return;
+    while (cap--) {
+        now = port_in32(a->io + RTL_TIMER);
+        if (now == UINT32_MAX || (uint32_t)(now - start) >= target)
+            break;
+    }
 }
 
 static void bus_barrier(void *c)
@@ -211,21 +223,27 @@ static void *ethernet_filter(struct adapter *a)
     return filter;
 }
 
-/* Running totals: counter_base plus the change since the snapshot taken at
- * the last chip start. Differences are right whether or not a chip reset
- * clears the hardware counters, and modular arithmetic absorbs one wrap of
- * the 16-bit counters between samples. */
-static void read_counters(struct adapter *a, struct counters *out)
+/* Running totals: fold the change since the last sample into counter_base
+ * and advance tally_start. Updating on every query (not only on reset)
+ * lets the 16-bit hardware counters wrap arbitrarily many times without a
+ * reset as long as fewer than 65,536 events occur between samples, and
+ * stays accurate whether or not a chip reset clears the hardware counters. */
+static void sample_counters(struct adapter *a)
 {
     struct rtl_tally t;
-    const struct counters *s = &a->tally_start;
-    *out = a->counter_base;
-    if (rtl_dump_tally(&a->device, &t) == RTL_OK) {
-        out->rx_missed += (uint16_t)(t.rx_missed - s->rx_missed);
-        out->rx_alignment += (uint16_t)(t.rx_alignment - s->rx_alignment);
-        out->tx_one_collision += t.tx_one_collision - s->tx_one_collision;
-        out->tx_multi_collision += t.tx_multi_collision - s->tx_multi_collision;
-    }
+    if (rtl_dump_tally(&a->device, &t) != RTL_OK)
+        return;
+    a->counter_base.rx_missed += (uint16_t)(t.rx_missed - a->tally_start.rx_missed);
+    a->counter_base.rx_alignment +=
+        (uint16_t)(t.rx_alignment - a->tally_start.rx_alignment);
+    a->counter_base.tx_one_collision +=
+        t.tx_one_collision - a->tally_start.tx_one_collision;
+    a->counter_base.tx_multi_collision +=
+        t.tx_multi_collision - a->tally_start.tx_multi_collision;
+    a->tally_start.rx_missed = t.rx_missed;
+    a->tally_start.rx_alignment = t.rx_alignment;
+    a->tally_start.tx_one_collision = t.tx_one_collision;
+    a->tally_start.tx_multi_collision = t.tx_multi_collision;
 }
 
 static void snapshot_counters(struct adapter *a)
@@ -742,32 +760,37 @@ static void NDIS_CALL handle_interrupt(ndis_handle context)
     update_mask(a);
 }
 
-static ndis_status NDIS_CALL send(ndis_handle context, void *packet_pointer,
-                                 uint32_t flags)
+static int gather_packet(void *context, uint8_t *dst, unsigned max_size,
+                         unsigned *out_size)
 {
-    struct adapter *a = context;
-    struct ndis_packet *packet = packet_pointer;
+    struct ndis_packet *packet = context;
     struct ndis_buffer *buffer;
     unsigned total = 0;
-    enum rtl_result r;
-    (void)flags;
-    if (a->needs_reset || !a->device.running || a->device.faulted)
-        return NDIS_STATUS_FAILURE;
     for (buffer = packet->head; buffer; buffer = buffer->next) {
         void *va = 0;
         uint32_t length = 0;
         NdisQueryBuffer(buffer, &va, &length);
-        if (length > RTL_MAX_FRAME - total || (length && !va)) {
-            ++a->tx_rejected;
-            return NDIS_STATUS_FAILURE;
-        }
-        copy(a->scratch + total, va, length);
+        if (length > max_size - total || (length && !va))
+            return 0;
+        copy(dst + total, va, length);
         total += length;
     }
-    r = rtl_send(&a->device, a->scratch, total);
+    *out_size = total;
+    return 1;
+}
+
+static ndis_status NDIS_CALL send(ndis_handle context, void *packet_pointer,
+                                 uint32_t flags)
+{
+    struct adapter *a = context;
+    enum rtl_result r;
+    (void)flags;
+    if (a->needs_reset || !a->device.running || a->device.faulted)
+        return NDIS_STATUS_FAILURE;
+    r = rtl_send_gather(&a->device, gather_packet, packet_pointer);
     if (r == RTL_FULL) {
         rtl_reap_tx(&a->device);
-        r = rtl_send(&a->device, a->scratch, total);
+        r = rtl_send_gather(&a->device, gather_packet, packet_pointer);
         if (r == RTL_FULL) {
             a->send_blocked = 1;
             return NDIS_STATUS_RESOURCES;
@@ -818,7 +841,7 @@ static ndis_status restart(struct adapter *a)
 {
     a->interrupts_allowed = 0;
     update_mask(a);
-    read_counters(a, &a->counter_base);
+    sample_counters(a);
     if (rtl_stop(&a->device) != RTL_OK) {
         if (!bus_master_off(a))
             a->dma_unsafe = 1;
@@ -895,7 +918,6 @@ static ndis_status NDIS_CALL query(ndis_handle context, uint32_t oid,
                                    uint32_t *written, uint32_t *needed)
 {
     struct adapter *a = context;
-    struct counters counters;
     uint32_t value = 0;
     uint16_t short_value;
     uint8_t vendor[4];
@@ -977,8 +999,8 @@ static ndis_status NDIS_CALL query(ndis_handle context, uint32_t oid,
         value = a->device.stats.rx_error;
         break;
     case OID_GEN_RCV_NO_BUFFER:
-        read_counters(a, &counters);
-        value = counters.rx_missed + a->rx_dropped;
+        sample_counters(a);
+        value = a->counter_base.rx_missed + a->rx_dropped;
         break;
     case OID_802_3_PERMANENT_ADDRESS:
         source = a->permanent;
@@ -996,16 +1018,16 @@ static ndis_status NDIS_CALL query(ndis_handle context, uint32_t oid,
         value = MAX_MULTICAST;
         break;
     case OID_802_3_RCV_ERROR_ALIGNMENT:
-        read_counters(a, &counters);
-        value = counters.rx_alignment;
+        sample_counters(a);
+        value = a->counter_base.rx_alignment;
         break;
     case OID_802_3_XMIT_ONE_COLLISION:
-        read_counters(a, &counters);
-        value = counters.tx_one_collision;
+        sample_counters(a);
+        value = a->counter_base.tx_one_collision;
         break;
     case OID_802_3_XMIT_MORE_COLLISIONS:
-        read_counters(a, &counters);
-        value = counters.tx_multi_collision;
+        sample_counters(a);
+        value = a->counter_base.tx_multi_collision;
         break;
     default:
         return NDIS_STATUS_INVALID_OID;

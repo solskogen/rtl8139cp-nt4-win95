@@ -362,6 +362,84 @@ static void test_transmit(void)
     assert(rtl_send(&device, frame, 60) == RTL_STOPPED);
 }
 
+struct gather_parts {
+    const uint8_t *parts[3];
+    unsigned lengths[3];
+    unsigned count;
+    int fail;
+    unsigned forced_size;
+};
+
+static int gather_parts_fn(void *ctx, uint8_t *dst, unsigned max_size,
+                           unsigned *out_size)
+{
+    const struct gather_parts *g = ctx;
+    unsigned i, total = 0;
+    if (g->fail)
+        return 0;
+    if (g->forced_size) {
+        *out_size = g->forced_size;
+        return 1;
+    }
+    for (i = 0; i < g->count; ++i) {
+        if (g->lengths[i] > max_size - total)
+            return 0;
+        memcpy(dst + total, g->parts[i], g->lengths[i]);
+        total += g->lengths[i];
+    }
+    *out_size = total;
+    return 1;
+}
+
+static void test_send_gather(void)
+{
+    uint8_t frame[RTL_MAX_FRAME];
+    struct gather_parts g;
+    unsigned i, head, polls;
+    for (i = 0; i < sizeof(frame); ++i)
+        frame[i] = (uint8_t)(i + 1);
+    frame[12] = 0x08;
+    frame[13] = 0x00;
+
+    setup(0);
+    g = (struct gather_parts){
+        .parts = {frame, frame + 12, frame + 14},
+        .lengths = {12, 2, sizeof(frame) - 14},
+        .count = 3,
+    };
+    assert(rtl_send_gather(&device, gather_parts_fn, &g) == RTL_OK);
+    assert((tx_ring[0].status & RTL_LENGTH_MASK) == RTL_MAX_FRAME);
+    assert(memcmp(tx_buffers[0], frame, RTL_MAX_FRAME) == 0);
+
+    /* VLAN-enabled multi-part gather up to 1514 bytes inserts tag in-place. */
+    setup(0x123);
+    assert(rtl_send_gather(&device, gather_parts_fn, &g) == RTL_OK);
+    assert((tx_ring[0].status & RTL_LENGTH_MASK) == RTL_MAX_TAGGED_FRAME);
+    assert(memcmp(tx_buffers[0], frame, 12) == 0);
+    assert(tx_buffers[0][12] == 0x81 && tx_buffers[0][13] == 0x00);
+    assert(tx_buffers[0][14] == 0x01 && tx_buffers[0][15] == 0x23);
+    assert(memcmp(tx_buffers[0] + 16, frame + 12, sizeof(frame) - 12) == 0);
+
+    /* Gather failures and invalid frames leave descriptor/ring untouched. */
+    head = device.tx_head;
+    polls = model.polls;
+    g.fail = 1;
+    assert(rtl_send_gather(&device, gather_parts_fn, &g) == RTL_INVALID);
+    g.fail = 0;
+    g.forced_size = 13;
+    assert(rtl_send_gather(&device, gather_parts_fn, &g) == RTL_INVALID);
+    g.forced_size = RTL_MAX_FRAME + 1;
+    assert(rtl_send_gather(&device, gather_parts_fn, &g) == RTL_INVALID);
+    g.forced_size = 0;
+    frame[12] = 0x81;
+    assert(rtl_send_gather(&device, gather_parts_fn, &g) == RTL_INVALID);
+    frame[12] = 0x88;
+    frame[13] = 0xa8;
+    assert(rtl_send_gather(&device, gather_parts_fn, &g) == RTL_INVALID);
+    assert(device.tx_head == head && device.tx_count == 1 && model.polls == polls);
+    assert(!(tx_ring[head].status & RTL_OWN));
+}
+
 static void test_receive(void)
 {
     unsigned i, round;
@@ -545,6 +623,7 @@ int main(void)
     test_identify();
     test_tally();
     test_transmit();
+    test_send_gather();
     test_receive();
     test_vlan();
     test_filters();
